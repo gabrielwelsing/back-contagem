@@ -1,8 +1,12 @@
 const express = require('express');
 const cors = require('cors');
-const { Pool } = require('pg');
+const { Pool, types } = require('pg');
 const jwt = require('jsonwebtoken');
 require('dotenv').config();
+const planilha = require('./planilha');
+
+// Colunas DATE voltam como texto 'AAAA-MM-DD' (sem conversão de fuso)
+types.setTypeParser(1082, v => v);
 
 const app = express();
 const port = process.env.PORT || 3001;
@@ -25,14 +29,17 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '10mb' }));
 
+// PGSSL=disable só para banco local de teste; no Railway fica como sempre foi
+const sslConfig = process.env.PGSSL === 'disable' ? false : { rejectUnauthorized: false };
+
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
+    ssl: sslConfig
 });
 
 const hubPool = new Pool({
     connectionString: process.env.HUB_DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
+    ssl: sslConfig
 });
 
 // --- CRIAÇÃO E MIGRAÇÃO AUTOMÁTICA ---
@@ -70,8 +77,38 @@ async function initDB() {
                 UNIQUE(empresa, tipo)
             );
         `);
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS notas (
+                id SERIAL PRIMARY KEY,
+                ns VARCHAR(10) NOT NULL,
+                topografo VARCHAR(50) NOT NULL,
+                user_id BIGINT,
+                user_email VARCHAR(255),
+                empresa VARCHAR(255),
+                aba VARCHAR(100),
+                projeto_id INTEGER,
+                us NUMERIC(10,2),
+                ambiental_servidao VARCHAR(20),
+                data_entrada DATE,
+                data_fechamento DATE,
+                us_ok BOOLEAN NOT NULL DEFAULT FALSE,
+                gedex_ok BOOLEAN NOT NULL DEFAULT FALSE,
+                gedex_ok_em TIMESTAMPTZ,
+                planilha_linha INTEGER,
+                planilha_escrito JSONB NOT NULL DEFAULT '{}',
+                planilha_status VARCHAR(20) NOT NULL DEFAULT 'pendente',
+                planilha_erro TEXT,
+                criado_em TIMESTAMPTZ DEFAULT NOW(),
+                atualizado_em TIMESTAMPTZ DEFAULT NOW()
+            );
+        `);
+        await pool.query(`ALTER TABLE projetos ADD COLUMN IF NOT EXISTS nota_id INTEGER`).catch(() => {});
         console.log('✅ Tabela "projetos" verificada/migrada.');
         console.log('✅ Tabela "empresa_configs" verificada/criada.');
+        console.log('✅ Tabela "notas" verificada/criada.');
+        console.log(planilha.configurada()
+            ? '✅ Planilha de produção configurada.'
+            : 'ℹ️  Planilha de produção não configurada (notas ficam só no app).');
     } catch (err) {
         console.error('❌ Erro ao criar tabela:', err.message);
     }
@@ -158,10 +195,21 @@ app.get('/api/projetos', requireAuth, async (req, res) => {
 
 app.post('/api/projetos', requireAuth, async (req, res) => {
     try {
-        const { ns, data_registro, postes, total, categorias_globais, topografo, ambiental, servidao, km_valor } = req.body;
+        const { ns, data_registro, postes, total, categorias_globais, topografo, ambiental, servidao, km_valor, nota_id, data_entrada } = req.body;
         const user = req.userDecoded;
 
         const errors = [];
+
+        // Contagem aberta a partir de uma nota da lista (etapa 1)
+        let nota = null;
+        if (nota_id !== undefined && nota_id !== null && nota_id !== '') {
+            nota = await buscarNota(nota_id);
+            if (!nota || !podeMexerNaNota(user, nota)) {
+                return res.status(404).json({ success: false, errors: ['Nota não encontrada.'] });
+            }
+            if (nota.ns !== ns) errors.push('A NS da contagem é diferente da NS da nota.');
+            if (!dataISOValida(data_entrada)) errors.push('Informe a data de entrada.');
+        }
 
         if (!ns || !/^\d{10}$/.test(ns)) {
             errors.push('NS deve ter exatamente 10 dígitos numéricos.');
@@ -217,13 +265,27 @@ app.post('/api/projetos', requireAuth, async (req, res) => {
         const empresa = user ? (user.empresa || null) : null;
 
         const result = await pool.query(
-            `INSERT INTO projetos (ns, data_registro, postes, total, categorias_globais, topografo, ambiental, servidao, km_valor, user_id, empresa)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+            `INSERT INTO projetos (ns, data_registro, postes, total, categorias_globais, topografo, ambiental, servidao, km_valor, user_id, empresa, nota_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
             [ns, data_registro, JSON.stringify(postes), totalParsed, JSON.stringify(categorias_globais),
-             topografoStr, ambiental, servidao || '', kmParsed, userId, empresa]
+             topografoStr, ambiental, servidao || '', kmParsed, userId, empresa, nota ? nota.id : null]
         );
+        const projeto = result.rows[0];
 
-        res.status(201).json({ success: true, projeto: result.rows[0] });
+        if (!nota) {
+            return res.status(201).json({ success: true, projeto });
+        }
+
+        // Fecha a nota: US, ambiental/servidão, datas -> planilha
+        await pool.query(
+            `UPDATE notas SET projeto_id = $2, us = $3, ambiental_servidao = $4, data_entrada = $5,
+                    data_fechamento = $6, us_ok = TRUE, topografo = $7, atualizado_em = NOW()
+             WHERE id = $1`,
+            [nota.id, projeto.id, Math.round(totalParsed * 100) / 100,
+             planilha.textoAmbiental(ambiental, servidao), data_entrada, planilha.hojeISO(), topografoStr]
+        );
+        const notaAtualizada = await sincronizarEGravar(nota.id);
+        res.status(201).json({ success: true, projeto, nota: notaAtualizada });
     } catch (error) {
         console.error('Erro POST /api/projetos:', error.message);
         res.status(500).json({ success: false, error: 'Erro ao salvar projeto.' });
@@ -238,6 +300,220 @@ app.delete('/api/projetos/:id', requireAuth, async (req, res) => {
     } catch (error) {
         console.error('Erro DELETE /api/projetos:', error.message);
         res.status(500).json({ success: false, error: 'Erro ao apagar projeto.' });
+    }
+});
+
+// =====================================================================
+// NOTAS (etapa 1: NS + topógrafo -> lista com US e Gedex -> planilha)
+// =====================================================================
+
+function dataISOValida(v) {
+    if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+    const d = new Date(v + 'T00:00:00Z');
+    return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+}
+
+function podeMexerNaNota(user, nota) {
+    if (!user || !nota) return false;
+    if (user.role === 'admin') return true;
+    if (user.role === 'admin_empresa') return Boolean(nota.empresa) && nota.empresa === user.empresa;
+    return String(nota.user_id) === String(user.user_id);
+}
+
+async function buscarNota(id) {
+    const n = parseInt(id, 10);
+    if (!Number.isInteger(n) || n <= 0) return null;
+    const r = await pool.query('SELECT * FROM notas WHERE id = $1', [n]);
+    return r.rows[0] || null;
+}
+
+/**
+ * Leva a nota para a planilha e grava o resultado na própria nota.
+ * Roda na fila da aba: relê a nota lá dentro para usar o estado mais novo
+ * (ex.: Gedex marcado e desmarcado em sequência).
+ */
+async function sincronizarEGravar(notaId) {
+    const inicial = await buscarNota(notaId);
+    if (!inicial) return null;
+    return planilha.naFila(inicial.aba || '-sem-aba-', async () => {
+        const nota = await buscarNota(notaId);
+        if (!nota) return null;
+        try {
+            const r = await planilha.sincronizarNota(nota);
+            const upd = await pool.query(
+                `UPDATE notas SET planilha_status = $2, planilha_erro = $3, planilha_linha = $4,
+                        planilha_escrito = $5, atualizado_em = NOW()
+                 WHERE id = $1 RETURNING *`,
+                [nota.id, r.status, r.erro, r.linha, JSON.stringify(r.escrito || {})]
+            );
+            return upd.rows[0];
+        } catch (err) {
+            console.error(`Erro planilha (nota ${nota.id}, NS ${nota.ns}):`, err.message);
+            const upd = await pool.query(
+                `UPDATE notas SET planilha_status = 'erro', planilha_erro = $2, atualizado_em = NOW()
+                 WHERE id = $1 RETURNING *`,
+                [nota.id, err.message]
+            );
+            return upd.rows[0];
+        }
+    });
+}
+
+// Início do dia de hoje em Brasília (sem horário de verão desde 2019)
+function inicioDeHojeBrasilia() {
+    return `${planilha.hojeISO()}T00:00:00-03:00`;
+}
+
+app.get('/api/notas/config', requireAuth, (req, res) => {
+    const user = req.userDecoded;
+    const aba = planilha.abaDoUsuario(user.email);
+    res.json({
+        success: true,
+        usaNotas: Boolean(aba) || user.role === 'admin',
+        aba,
+        planilhaConfigurada: planilha.configurada(),
+    });
+});
+
+// Lista: notas sem Gedex OK + as que ganharam Gedex OK hoje
+// (estas somem no dia seguinte, depois do expediente).
+app.get('/api/notas', requireAuth, async (req, res) => {
+    try {
+        const user = req.userDecoded;
+        const params = [inicioDeHojeBrasilia()];
+        let filtro = '';
+        if (user.role === 'admin') {
+            // vê todas
+        } else if (user.role === 'admin_empresa') {
+            params.push(user.empresa || null);
+            filtro = ` AND empresa = $${params.length}`;
+        } else {
+            params.push(user.user_id);
+            filtro = ` AND user_id = $${params.length}`;
+        }
+        const r = await pool.query(
+            `SELECT * FROM notas
+             WHERE (gedex_ok = FALSE OR gedex_ok_em >= $1)${filtro}
+             ORDER BY criado_em ASC, id ASC`,
+            params
+        );
+
+        // Reenvio automático, em segundo plano, do que falhou há mais de 1 minuto
+        const umMinuto = Date.now() - 60000;
+        r.rows
+            .filter(n => (n.planilha_status === 'erro' || n.planilha_status === 'pendente') &&
+                         new Date(n.atualizado_em).getTime() < umMinuto)
+            .slice(0, 5)
+            .forEach(n => sincronizarEGravar(n.id).catch(() => {}));
+
+        res.json({ success: true, notas: r.rows });
+    } catch (error) {
+        console.error('Erro GET /api/notas:', error.message);
+        res.status(500).json({ success: false, error: 'Erro ao buscar notas.' });
+    }
+});
+
+app.post('/api/notas', requireAuth, async (req, res) => {
+    try {
+        const user = req.userDecoded;
+        const ns = String(req.body.ns || '').trim();
+        const topografo = String(req.body.topografo || '').trim();
+
+        const errors = [];
+        if (!/^\d{10}$/.test(ns)) errors.push('NS deve ter exatamente 10 dígitos numéricos.');
+        if (!topografo || topografo.length > 50) errors.push('Topógrafo é obrigatório e deve ter no máximo 50 caracteres.');
+        if (errors.length) return res.status(400).json({ success: false, errors });
+
+        // Mesma NS já aberta na lista (da mesma pessoa ou da mesma empresa)?
+        const dup = await pool.query(
+            `SELECT id, user_email FROM notas
+             WHERE ns = $1 AND gedex_ok = FALSE AND (user_id = $2 OR ($3::text IS NOT NULL AND empresa = $3))
+             LIMIT 1`,
+            [ns, user.user_id, user.empresa || null]
+        );
+        if (dup.rows.length) {
+            const quem = dup.rows[0].user_email && dup.rows[0].user_email !== user.email
+                ? ` (de ${dup.rows[0].user_email})` : '';
+            return res.status(409).json({ success: false, errors: [`Esta NS já está na lista${quem}.`] });
+        }
+
+        const aba = planilha.abaDoUsuario(user.email);
+        const status = aba ? 'pendente' : 'sem_planilha';
+        const ins = await pool.query(
+            `INSERT INTO notas (ns, topografo, user_id, user_email, empresa, aba, planilha_status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+            [ns, topografo, user.user_id, user.email || null, user.empresa || null, aba, status]
+        );
+        const nota = await sincronizarEGravar(ins.rows[0].id);
+        res.status(201).json({ success: true, nota });
+    } catch (error) {
+        console.error('Erro POST /api/notas:', error.message);
+        res.status(500).json({ success: false, error: 'Erro ao criar nota.' });
+    }
+});
+
+app.patch('/api/notas/:id/gedex', requireAuth, async (req, res) => {
+    try {
+        const nota = await buscarNota(req.params.id);
+        if (!nota || !podeMexerNaNota(req.userDecoded, nota)) {
+            return res.status(404).json({ success: false, error: 'Nota não encontrada.' });
+        }
+        const ok = req.body.ok === true;
+        await pool.query(
+            `UPDATE notas SET gedex_ok = $2, gedex_ok_em = CASE WHEN $2 THEN NOW() ELSE NULL END, atualizado_em = NOW()
+             WHERE id = $1`,
+            [nota.id, ok]
+        );
+        const atualizada = await sincronizarEGravar(nota.id);
+        res.json({ success: true, nota: atualizada });
+    } catch (error) {
+        console.error('Erro PATCH /api/notas/:id/gedex:', error.message);
+        res.status(500).json({ success: false, error: 'Erro ao atualizar Gedex.' });
+    }
+});
+
+app.post('/api/notas/:id/sincronizar', requireAuth, async (req, res) => {
+    try {
+        const nota = await buscarNota(req.params.id);
+        if (!nota || !podeMexerNaNota(req.userDecoded, nota)) {
+            return res.status(404).json({ success: false, error: 'Nota não encontrada.' });
+        }
+        const atualizada = await sincronizarEGravar(nota.id);
+        res.json({ success: true, nota: atualizada });
+    } catch (error) {
+        console.error('Erro POST /api/notas/:id/sincronizar:', error.message);
+        res.status(500).json({ success: false, error: 'Erro ao reenviar para a planilha.' });
+    }
+});
+
+// Só apaga nota lançada por engano (sem contagem e sem Gedex).
+// Na planilha, limpa NS e topógrafo apenas se o resto da linha estiver vazio.
+app.delete('/api/notas/:id', requireAuth, async (req, res) => {
+    try {
+        const nota = await buscarNota(req.params.id);
+        if (!nota || !podeMexerNaNota(req.userDecoded, nota)) {
+            return res.status(404).json({ success: false, error: 'Nota não encontrada.' });
+        }
+        if (nota.us_ok || nota.gedex_ok) {
+            return res.status(409).json({ success: false, error: 'Esta nota já tem contagem ou Gedex e não pode ser apagada.' });
+        }
+        const resultado = await planilha.naFila(nota.aba || '-sem-aba-', async () => {
+            const atual = await buscarNota(nota.id);
+            if (!atual) return { limpou: false };
+            let limpeza = { limpou: false };
+            try {
+                limpeza = await planilha.limparNota(atual);
+            } catch (err) {
+                console.error(`Erro ao limpar planilha (nota ${atual.id}):`, err.message);
+                limpeza = { limpou: false, erro: err.message };
+            }
+            await pool.query('DELETE FROM notas WHERE id = $1', [atual.id]);
+            return limpeza;
+        });
+        res.json({ success: true, limpouPlanilha: resultado.limpou, erroPlanilha: resultado.erro || null });
+    } catch (error) {
+        console.error('Erro DELETE /api/notas/:id:', error.message);
+        res.status(500).json({ success: false, error: 'Erro ao apagar nota.' });
     }
 });
 
