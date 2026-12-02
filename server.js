@@ -146,10 +146,12 @@ async function requireAuth(req, res, next) {
     const token = auth.split(' ')[1];
     try {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        const result = await hubPool.query(`SELECT token_version FROM users WHERE id = $1`, [decoded.user_id]);
+        const result = await hubPool.query(`SELECT token_version, email FROM users WHERE id = $1`, [decoded.user_id]);
         const user = result.rows[0];
         if (!user) return res.status(401).json({ error: 'Usuário não encontrado' });
         if (user.token_version !== decoded.token_version) return res.status(401).json({ error: 'Sessão encerrada' });
+        // O token do hub não traz o e-mail; ele vem do cadastro do hub (define a aba da planilha).
+        if (!decoded.email && user.email) decoded.email = user.email;
         req.userDecoded = decoded;
         next();
     } catch (err) {
