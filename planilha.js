@@ -15,7 +15,13 @@
 // Regra de ouro: o app nunca apaga nem sobrescreve o que uma pessoa digitou.
 // Uma célula só é escrita se estiver vazia ou se ainda tiver exatamente o
 // valor que o próprio app escreveu da última vez (guardado em
-// notas.planilha_escrito). ORDEM, REQC e OBS nunca são tocadas.
+// notas.planilha_escrito). A exceção é a edição feita no próprio app
+// (botão Editar): os campos que a pessoa mudou ali são gravados por cima.
+// ORDEM e REQC nunca são tocadas; OBS só recebe "KAFFA".
+//
+// Cada nota tem a SUA linha. NS repetida (já na planilha ou no banco) vai
+// para uma linha nova, pintada de laranja; o app nunca reaproveita a linha
+// antiga de outra ocorrência da mesma NS.
 // =====================================================================
 
 const fs = require('fs');
@@ -34,9 +40,14 @@ const CAMPOS = {
     data_entrada:    { padrao: 'C', nomes: ['DATA DE ENTRADA', 'DATA ENTRADA'] },
     us:              { padrao: 'D', nomes: ['US'] },
     ambiental:       { padrao: 'E', nomes: ['AMBIENTAL/SERVIDAO', 'AMBIENTAL / SERVIDAO', 'AMBIENTAL'] },
+    ordem:           { padrao: 'F', nomes: ['ORDEM'] },           // só leitura
+    reqc:            { padrao: 'G', nomes: ['REQC'] },            // só leitura
     data_fechamento: { padrao: 'H', nomes: ['DATA DE FECHAMENTO', 'DATA FECHAMENTO'] },
+    obs:             { padrao: 'I', nomes: ['OBS', 'OBSERVACAO', 'OBSERVACOES'] },
     gedex:           { padrao: 'J', nomes: ['GEDEX'] },
 };
+const TEXTO_KAFFA = 'KAFFA';
+const COR_REPETIDA = { red: 1, green: 0.85, blue: 0.6 }; // laranja claro
 const ULTIMA_COLUNA = 'K'; // lê até a K para achar a última linha usada
 
 // ---------------------------------------------------------------------
@@ -111,7 +122,8 @@ function isoParaBR(iso) {
 }
 
 function textoAmbiental(ambiental, servidao) {
-    if (ambiental !== 'SIM') return 'NÃO';
+    if (ambiental === 'NÃO') return 'NÃO';
+    if (ambiental !== 'SIM') return null; // Kaffa sem ambiental informado
     return servidao ? `VA-${servidao}` : 'VA';
 }
 
@@ -256,16 +268,37 @@ async function lerAba(aba) {
     return { info, linhas, colunas: mapearColunas(linhas[0]) };
 }
 
-/** Devolve o número da linha (1-based) da NS na aba, ou null. */
-function acharLinhaDaNS(linhas, colNS, ns, linhaPreferida) {
-    const alvo = soDigitos(ns);
-    const bate = (i) => soDigitos((linhas[i] || [])[colNS]) === alvo;
-    if (linhaPreferida && linhaPreferida >= 2 && bate(linhaPreferida - 1)) return linhaPreferida;
-    // procura de baixo para cima: se a NS aparecer duas vezes, fica a mais recente
-    for (let i = linhas.length - 1; i >= 1; i--) {
-        if (bate(i)) return i + 1;
+/**
+ * Linha (1-based) que pertence a esta nota, ou null se a nota ainda não tem
+ * linha na planilha. Nunca devolve a linha de outra ocorrência da mesma NS.
+ *   - usa a linha guardada, se a NS que o app escreveu ainda está lá;
+ *   - se alguém inseriu/apagou linhas acima, procura a linha que tem todos
+ *     os valores que o app escreveu para esta nota.
+ * Retorna { linha, sumiu }: sumiu = a nota já foi lançada, mas a linha dela
+ * não foi encontrada (apagada ou alterada à mão).
+ */
+function acharLinhaDaNota(linhas, colunas, nota, ocupadas = new Set()) {
+    const escrito = nota.planilha_escrito || {};
+    const pref = nota.planilha_linha;
+    // Notas da versão anterior podiam "adotar" uma linha com a NS digitada à
+    // mão sem escrever a NS: para elas vale a NS da própria nota.
+    const nsApp = soDigitos(escrito.ns) || (pref ? soDigitos(nota.ns) : '');
+    if (!nsApp) return { linha: null, sumiu: false }; // nunca foi lançada
+    const nsDaLinha = (i) => soDigitos((linhas[i] || [])[colunas.ns]);
+    if (pref && pref >= 2 && nsDaLinha(pref - 1) === nsApp) {
+        return { linha: pref, sumiu: false };
     }
-    return null;
+    const campos = Object.keys(escrito).filter(c => c !== 'ns' && colunas[c] !== undefined);
+    if (campos.length) {
+        for (let i = linhas.length - 1; i >= 1; i--) {
+            if (ocupadas.has(i + 1)) continue; // linha de outra nota (mesma NS repetida)
+            const row = linhas[i] || [];
+            if (nsDaLinha(i) === nsApp && campos.every(c => mesmoValor(row[colunas[c]], escrito[c]))) {
+                return { linha: i + 1, sumiu: false };
+            }
+        }
+    }
+    return { linha: null, sumiu: true };
 }
 
 function ultimaLinhaUsada(linhas) {
@@ -288,13 +321,19 @@ function valoresDesejados(nota) {
         us: null,
         ambiental: null,
         data_fechamento: null,
+        obs: null,
         gedex: nota.gedex_ok ? 'OK' : null,
     };
     if (nota.us_ok) {
         v.data_entrada = nota.data_entrada ? isoParaBR(nota.data_entrada) : null;
-        v.us = nota.us !== null && nota.us !== undefined ? Number(nota.us) : null;
         v.ambiental = nota.ambiental_servidao || null;
-        v.data_fechamento = nota.data_fechamento ? isoParaBR(nota.data_fechamento) : null;
+        if (nota.kaffa) {
+            // Kaffa: sem US e sem data de fechamento, como já é feito à mão
+            v.obs = TEXTO_KAFFA;
+        } else {
+            v.us = nota.us !== null && nota.us !== undefined ? Number(nota.us) : null;
+            v.data_fechamento = nota.data_fechamento ? isoParaBR(nota.data_fechamento) : null;
+        }
     }
     return v;
 }
@@ -303,15 +342,43 @@ function mesmoValor(atual, escrito) {
     return String(atual || '').trim() === String(escrito || '').trim();
 }
 
+const NOMES_CAMPOS = {
+    ns: 'NS', topografo: 'TOPÓGRAFO', data_entrada: 'DATA DE ENTRADA', us: 'US',
+    ambiental: 'AMBIENTAL/SERVIDÃO', data_fechamento: 'DATA DE FECHAMENTO', obs: 'OBS', gedex: 'GEDEX',
+};
+
+async function pintarLinha(aba, sheetId, linha, colunas, cor) {
+    const ultimaCol = Math.max(...Object.values(colunas)) + 1;
+    await chamarSheets(':batchUpdate', {
+        method: 'POST',
+        body: {
+            requests: [{
+                repeatCell: {
+                    range: { sheetId, startRowIndex: linha - 1, endRowIndex: linha, startColumnIndex: 0, endColumnIndex: ultimaCol },
+                    // sem cor = volta ao padrão da planilha
+                    cell: { userEnteredFormat: cor ? { backgroundColor: cor } : {} },
+                    fields: 'userEnteredFormat.backgroundColor',
+                },
+            }],
+        },
+    });
+}
+
 /**
  * Leva o estado da nota para a planilha.
+ * opcoes:
+ *   forcar:      campos que a pessoa mudou no Editar do app (gravam por cima)
+ *   linhaNova:   se a linha da nota sumiu, lança de novo numa linha nova
+ *                (só quando a pessoa pede, no botão ↻)
+ *   pintar:      true/false = pinta/despinta a linha (NS repetida)
+ *   ocupadas:    Set com as linhas desta aba que são de outras notas
  * Retorna { status, linha, escrito, erro } para gravar de volta na nota.
  *   status: 'ok' | 'conflito' | 'sem_planilha'
  * Lança erro se o Google falhar (quem chama grava status 'erro').
  * Quem chama deve rodar isto dentro de naFila(nota.aba, ...), relendo a nota
  * do banco lá dentro e gravando o resultado antes de sair da fila.
  */
-async function sincronizarNota(nota) {
+async function sincronizarNota(nota, opcoes = {}) {
     if (!nota.aba) {
         return { status: 'sem_planilha', linha: nota.planilha_linha || null, escrito: nota.planilha_escrito || {}, erro: null };
     }
@@ -320,15 +387,27 @@ async function sincronizarNota(nota) {
         // Vira 'erro' para ser reenviada sozinha quando a configuração chegar.
         throw new Error('A planilha ainda não está configurada no servidor; a nota será enviada assim que estiver.');
     }
+    const forcar = new Set(opcoes.forcar || []);
 
     const { info, linhas, colunas } = await lerAba(nota.aba);
-    const escritoAntes = nota.planilha_escrito || {};
+    let escritoAntes = nota.planilha_escrito || {};
     const desejado = valoresDesejados(nota);
 
-    let linha = acharLinhaDaNS(linhas, colunas.ns, nota.ns, nota.planilha_linha);
+    let { linha, sumiu } = acharLinhaDaNota(linhas, colunas, nota, opcoes.ocupadas);
+    if (sumiu && !opcoes.linhaNova) {
+        return {
+            status: 'conflito',
+            linha: nota.planilha_linha || null,
+            escrito: escritoAntes,
+            erro: `A linha desta NS não foi encontrada na planilha (linha ${nota.planilha_linha || '?'} foi apagada ou alterada). ` +
+                  'Clique em ↻ para lançar de novo numa linha nova.',
+        };
+    }
     const linhaNova = !linha;
     if (linhaNova) {
-        linha = ultimaLinhaUsada(linhas) + 1;
+        escritoAntes = {}; // linha nova: nada desta nota está nela
+        // depois da última linha usada e de qualquer linha que já é de outra nota
+        linha = Math.max(ultimaLinhaUsada(linhas), ...(opcoes.ocupadas || [])) + 1;
         if (linha > info.linhas) {
             await chamarSheets(':batchUpdate', {
                 method: 'POST',
@@ -352,10 +431,10 @@ async function sincronizarNota(nota) {
             if (!vazio && foiOApp) escritas.push({ campo, col, valor: '' });
             continue;
         }
-        if (vazio || foiOApp) {
-            escritas.push({ campo, col, valor });
-        } else if (campo === 'ns') {
-            // a linha foi achada pela própria NS; nada a fazer
+        if (vazio || foiOApp || forcar.has(campo)) {
+            if (!(foiOApp && mesmoValorDesejado(atual, valor)) || forcar.has(campo)) {
+                escritas.push({ campo, col, valor });
+            }
         } else if (!mesmoValorDesejado(atual, valor)) {
             conflitos.push(campo);
         }
@@ -374,6 +453,11 @@ async function sincronizarNota(nota) {
         });
     }
 
+    const pintar = linhaNova ? Boolean(nota.repetida) || undefined : opcoes.pintar;
+    if (pintar !== undefined) {
+        await pintarLinha(nota.aba, info.sheetId, linha, colunas, pintar ? COR_REPETIDA : null);
+    }
+
     // Relê a linha para guardar exatamente como o Google formatou o que
     // escrevemos (ex.: 2.15 -> "2,15"); é isso que compara da próxima vez.
     const escrito = { ...escritoAntes };
@@ -383,18 +467,17 @@ async function sincronizarNota(nota) {
         const valores = (lida.values && lida.values[0]) || [];
         for (const e of escritas) {
             const v = valores[e.col];
-            if (e.valor === '' ) delete escrito[e.campo];
+            if (e.valor === '') delete escrito[e.campo];
             else escrito[e.campo] = v === undefined ? '' : String(v);
         }
     }
 
-    const nomes = { topografo: 'TOPÓGRAFO', data_entrada: 'DATA DE ENTRADA', us: 'US', ambiental: 'AMBIENTAL/SERVIDÃO', data_fechamento: 'DATA DE FECHAMENTO', gedex: 'GEDEX' };
     return {
         status: conflitos.length ? 'conflito' : 'ok',
         linha,
         escrito,
         erro: conflitos.length
-            ? `Alguém editou na planilha e o app não sobrescreveu: ${conflitos.map(c => nomes[c] || c).join(', ')} (linha ${linha}).`
+            ? `Alguém editou na planilha e o app não sobrescreveu: ${conflitos.map(c => NOMES_CAMPOS[c] || c).join(', ')} (linha ${linha}).`
             : null,
     };
 }
@@ -411,37 +494,75 @@ function mesmoValorDesejado(atual, valor) {
 }
 
 /**
- * Remove da planilha a linha de uma nota apagada no app — mas só limpa NS e
- * topógrafo se o resto da linha estiver vazio e os dois ainda forem os
- * valores que o app escreveu. Nunca apaga a linha inteira.
+ * Tira da planilha uma nota excluída no app: apaga as células que o app
+ * escreveu (e a cor de repetida). Se a linha tiver qualquer coisa digitada
+ * à mão (ORDEM, REQC, OBS, ou um valor do app alterado), não mexe em nada e
+ * avisa — nunca apaga o que uma pessoa digitou.
  * Também deve rodar dentro de naFila(nota.aba, ...).
  */
-async function limparNota(nota) {
+async function limparNota(nota, ocupadas) {
     if (!nota.aba || !configurada()) return { limpou: false };
-    const { linhas, colunas } = await lerAba(nota.aba);
-    const linha = acharLinhaDaNS(linhas, colunas.ns, nota.ns, nota.planilha_linha);
+    const { info, linhas, colunas } = await lerAba(nota.aba);
+    const { linha } = acharLinhaDaNota(linhas, colunas, nota, ocupadas);
     if (!linha) return { limpou: false };
     const atuais = linhas[linha - 1] || [];
     const escrito = nota.planilha_escrito || {};
-    const usadas = atuais
+    const colDoApp = new Map(); // coluna -> campo escrito pelo app com o valor intacto
+    for (const [campo, valor] of Object.entries(escrito)) {
+        const col = colunas[campo];
+        if (col !== undefined && mesmoValor(atuais[col], valor)) colDoApp.set(col, campo);
+    }
+    const digitadas = atuais
         .map((v, i) => ({ v: String(v || '').trim(), i }))
-        .filter(c => c.v !== '' && c.i !== colunas.ns && c.i !== colunas.topografo);
-    const nsDoApp = escrito.ns !== undefined && mesmoValor(atuais[colunas.ns], escrito.ns);
-    const topoDoApp = String(atuais[colunas.topografo] || '').trim() === '' ||
-        (escrito.topografo !== undefined && mesmoValor(atuais[colunas.topografo], escrito.topografo));
-    if (usadas.length || !nsDoApp || !topoDoApp) return { limpou: false };
-
-    await chamarSheets('/values:batchUpdate', {
-        method: 'POST',
-        body: {
-            valueInputOption: 'USER_ENTERED',
-            data: [colunas.ns, colunas.topografo].map(col => ({
-                range: `${aspasAba(nota.aba)}!${indiceParaLetra(col)}${linha}`,
-                values: [['']],
-            })),
-        },
-    });
+        .filter(c => c.v !== '' && !colDoApp.has(c.i));
+    if (digitadas.length) {
+        return {
+            limpou: false,
+            linha,
+            aviso: `A linha ${linha} da aba ${nota.aba} tem dados digitados à mão e não foi apagada; confira na planilha.`,
+        };
+    }
+    if (colDoApp.size) {
+        await chamarSheets('/values:batchUpdate', {
+            method: 'POST',
+            body: {
+                valueInputOption: 'USER_ENTERED',
+                data: [...colDoApp.keys()].map(col => ({
+                    range: `${aspasAba(nota.aba)}!${indiceParaLetra(col)}${linha}`,
+                    values: [['']],
+                })),
+            },
+        });
+    }
+    if (nota.repetida) await pintarLinha(nota.aba, info.sheetId, linha, colunas, null);
     return { limpou: true, linha };
+}
+
+/**
+ * Todas as vezes que a NS aparece nas abas da planilha (as do PLANILHA_ABAS).
+ * Falha de leitura numa aba não derruba as outras.
+ */
+async function ocorrenciasNaPlanilha(ns) {
+    if (!configurada()) return [];
+    const alvo = soDigitos(ns);
+    const abas = [...new Set(Object.values(mapaAbas()))];
+    const out = [];
+    for (const aba of abas) {
+        let dados;
+        try { dados = await lerAba(aba); } catch (err) {
+            console.error(`Erro ao ler a aba ${aba} (ocorrências):`, err.message);
+            continue;
+        }
+        const { linhas, colunas } = dados;
+        for (let i = 1; i < linhas.length; i++) {
+            const row = linhas[i] || [];
+            if (soDigitos(row[colunas.ns]) !== alvo) continue;
+            const item = { aba, linha: i + 1 };
+            for (const campo of Object.keys(CAMPOS)) item[campo] = String(row[colunas[campo]] || '').trim();
+            out.push(item);
+        }
+    }
+    return out;
 }
 
 module.exports = {
@@ -450,8 +571,9 @@ module.exports = {
     naFila,
     sincronizarNota,
     limparNota,
+    ocorrenciasNaPlanilha,
     textoAmbiental,
     hojeISO,
     // exportados para teste
-    _internos: { mapearColunas, acharLinhaDaNS, ultimaLinhaUsada, valoresDesejados, mesmoValorDesejado, indiceParaLetra, letraParaIndice },
+    _internos: { mapearColunas, acharLinhaDaNota, ultimaLinhaUsada, valoresDesejados, mesmoValorDesejado, indiceParaLetra, letraParaIndice },
 };

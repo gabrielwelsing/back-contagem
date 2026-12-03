@@ -103,6 +103,9 @@ async function initDB() {
             );
         `);
         await pool.query(`ALTER TABLE projetos ADD COLUMN IF NOT EXISTS nota_id INTEGER`).catch(() => {});
+        await pool.query(`ALTER TABLE projetos ADD COLUMN IF NOT EXISTS kaffa BOOLEAN NOT NULL DEFAULT FALSE`).catch(() => {});
+        await pool.query(`ALTER TABLE notas ADD COLUMN IF NOT EXISTS kaffa BOOLEAN NOT NULL DEFAULT FALSE`).catch(() => {});
+        await pool.query(`ALTER TABLE notas ADD COLUMN IF NOT EXISTS repetida BOOLEAN NOT NULL DEFAULT FALSE`).catch(() => {});
         console.log('✅ Tabela "projetos" verificada/migrada.');
         console.log('✅ Tabela "empresa_configs" verificada/criada.');
         console.log('✅ Tabela "notas" verificada/criada.');
@@ -198,6 +201,8 @@ app.get('/api/projetos', requireAuth, async (req, res) => {
 app.post('/api/projetos', requireAuth, async (req, res) => {
     try {
         const { ns, data_registro, postes, total, categorias_globais, topografo, ambiental, servidao, km_valor, nota_id, data_entrada } = req.body;
+        // Kaffa: vai para o Kaffa, sem somatório de US; salva igual no banco/histórico
+        const kaffa = req.body.kaffa === true;
         const user = req.userDecoded;
 
         const errors = [];
@@ -245,7 +250,8 @@ app.post('/api/projetos', requireAuth, async (req, res) => {
             }
         }
 
-        if (ambiental !== 'SIM' && ambiental !== 'NÃO') {
+        // No Kaffa o ambiental é opcional (vazio = não informado)
+        if (ambiental !== 'SIM' && ambiental !== 'NÃO' && !(kaffa && !ambiental)) {
             errors.push('Ambiental deve ser SIM ou NÃO.');
         }
 
@@ -256,7 +262,7 @@ app.post('/api/projetos', requireAuth, async (req, res) => {
         const kmParsed = parseFloat(km_valor) || 0;
         if (kmParsed < 0) errors.push('KM valor não pode ser negativo.');
 
-        const totalParsed = parseFloat(total) || 0;
+        const totalParsed = kaffa ? 0 : (parseFloat(total) || 0);
         if (totalParsed < 0) errors.push('Total não pode ser negativo.');
 
         if (errors.length > 0) {
@@ -266,27 +272,47 @@ app.post('/api/projetos', requireAuth, async (req, res) => {
         const userId = user ? user.user_id : null;
         const empresa = user ? (user.empresa || null) : null;
 
-        const result = await pool.query(
-            `INSERT INTO projetos (ns, data_registro, postes, total, categorias_globais, topografo, ambiental, servidao, km_valor, user_id, empresa, nota_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-            [ns, data_registro, JSON.stringify(postes), totalParsed, JSON.stringify(categorias_globais),
-             topografoStr, ambiental, servidao || '', kmParsed, userId, empresa, nota ? nota.id : null]
-        );
+        const valores = [ns, data_registro, JSON.stringify(postes), totalParsed, JSON.stringify(categorias_globais),
+             topografoStr, ambiental || '', servidao || '', kmParsed, userId, empresa, nota ? nota.id : null, kaffa];
+
+        // Nota recontada: substitui a contagem anterior dela no histórico
+        // (senão a mesma NS somaria duas vezes no relatório).
+        let result = { rows: [] };
+        if (nota && nota.projeto_id) {
+            result = await pool.query(
+                `UPDATE projetos SET ns = $1, data_registro = $2, postes = $3, total = $4, categorias_globais = $5,
+                        topografo = $6, ambiental = $7, servidao = $8, km_valor = $9, user_id = $10, empresa = $11,
+                        nota_id = $12, kaffa = $13
+                 WHERE id = $14 AND nota_id = $12 RETURNING *`,
+                [...valores, nota.projeto_id]
+            );
+        }
+        if (!result.rows.length) {
+            result = await pool.query(
+                `INSERT INTO projetos (ns, data_registro, postes, total, categorias_globais, topografo, ambiental, servidao, km_valor, user_id, empresa, nota_id, kaffa)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+                valores
+            );
+        }
         const projeto = result.rows[0];
 
         if (!nota) {
             return res.status(201).json({ success: true, projeto });
         }
 
-        // Fecha a nota: US, ambiental/servidão, datas -> planilha
+        // Fecha a nota: US, ambiental/servidão, datas, Kaffa -> planilha
         await pool.query(
             `UPDATE notas SET projeto_id = $2, us = $3, ambiental_servidao = $4, data_entrada = $5,
-                    data_fechamento = $6, us_ok = TRUE, topografo = $7, atualizado_em = NOW()
+                    data_fechamento = $6, us_ok = TRUE, topografo = $7, kaffa = $8, atualizado_em = NOW()
              WHERE id = $1`,
-            [nota.id, projeto.id, Math.round(totalParsed * 100) / 100,
-             planilha.textoAmbiental(ambiental, servidao), data_entrada, planilha.hojeISO(), topografoStr]
+            [nota.id, projeto.id, kaffa ? null : Math.round(totalParsed * 100) / 100,
+             planilha.textoAmbiental(ambiental, servidao), data_entrada, planilha.hojeISO(), topografoStr, kaffa]
         );
-        const notaAtualizada = await sincronizarEGravar(nota.id);
+        // Recontagem/troca de Kaffa: a pessoa está refazendo, então US, OBS e
+        // data de fechamento seguem o que ela acabou de salvar.
+        const forcar = !nota.us_ok ? [] : ['us', 'ambiental', 'data_entrada']
+            .concat(kaffa !== nota.kaffa ? ['obs', 'data_fechamento'] : []);
+        const notaAtualizada = await sincronizarEGravar(nota.id, { forcar });
         res.status(201).json({ success: true, projeto, nota: notaAtualizada });
     } catch (error) {
         console.error('Erro POST /api/projetos:', error.message);
@@ -329,19 +355,30 @@ async function buscarNota(id) {
     return r.rows[0] || null;
 }
 
+/** Linhas da mesma aba que já pertencem a outras notas. */
+async function linhasDeOutrasNotas(nota) {
+    if (!nota.aba) return new Set();
+    const r = await pool.query(
+        `SELECT planilha_linha FROM notas WHERE aba = $1 AND id <> $2 AND planilha_linha IS NOT NULL`,
+        [nota.aba, nota.id]
+    );
+    return new Set(r.rows.map(x => x.planilha_linha));
+}
+
 /**
  * Leva a nota para a planilha e grava o resultado na própria nota.
  * Roda na fila da aba: relê a nota lá dentro para usar o estado mais novo
  * (ex.: Gedex marcado e desmarcado em sequência).
  */
-async function sincronizarEGravar(notaId) {
+async function sincronizarEGravar(notaId, opcoes = {}) {
     const inicial = await buscarNota(notaId);
     if (!inicial) return null;
     return planilha.naFila(inicial.aba || '-sem-aba-', async () => {
         const nota = await buscarNota(notaId);
         if (!nota) return null;
         try {
-            const r = await planilha.sincronizarNota(nota);
+            const ocupadas = await linhasDeOutrasNotas(nota);
+            const r = await planilha.sincronizarNota(nota, { ...opcoes, ocupadas });
             const upd = await pool.query(
                 `UPDATE notas SET planilha_status = $2, planilha_erro = $3, planilha_linha = $4,
                         planilha_escrito = $5, atualizado_em = NOW()
@@ -359,6 +396,27 @@ async function sincronizarEGravar(notaId) {
             return upd.rows[0];
         }
     });
+}
+
+/**
+ * A NS já apareceu antes (outra nota, contagem do histórico ou linha da
+ * planilha que não é a desta nota)?
+ */
+async function nsRepetida(ns, nota) {
+    const id = nota ? nota.id : null;
+    const r = await pool.query(
+        `SELECT
+            (SELECT COUNT(*) FROM notas WHERE ns = $1 AND ($2::int IS NULL OR id <> $2)) AS notas,
+            (SELECT COUNT(*) FROM projetos WHERE ns = $1 AND ($2::int IS NULL OR nota_id IS NULL OR nota_id <> $2)) AS projetos`,
+        [ns, id]
+    );
+    if (Number(r.rows[0].notas) > 0 || Number(r.rows[0].projetos) > 0) return true;
+    try {
+        const naPlanilha = await planilha.ocorrenciasNaPlanilha(ns);
+        return naPlanilha.some(o => !(nota && o.aba === nota.aba && o.linha === nota.planilha_linha));
+    } catch {
+        return false;
+    }
 }
 
 // Início do dia de hoje em Brasília (sem horário de verão desde 2019)
@@ -415,6 +473,36 @@ app.get('/api/notas', requireAuth, async (req, res) => {
     }
 });
 
+// Todas as vezes que uma NS apareceu: notas do app, contagens do histórico
+// e linhas da planilha (todas as abas).
+app.get('/api/notas/ocorrencias', requireAuth, async (req, res) => {
+    try {
+        const user = req.userDecoded;
+        const ns = String(req.query.ns || '').trim();
+        if (!/^\d{10}$/.test(ns)) return res.status(400).json({ success: false, error: 'NS inválida.' });
+        const params = [ns];
+        let filtro = '';
+        if (user.role !== 'admin') {
+            params.push(user.empresa || null);
+            filtro = ` AND empresa = $2`;
+        }
+        const [notasR, projR, naPlanilha] = await Promise.all([
+            pool.query(
+                `SELECT id, ns, topografo, aba, user_email, us, kaffa, ambiental_servidao, data_entrada,
+                        data_fechamento, us_ok, gedex_ok, planilha_linha, planilha_status, repetida, criado_em
+                 FROM notas WHERE ns = $1${filtro} ORDER BY criado_em ASC, id ASC`, params),
+            pool.query(
+                `SELECT id, ns, data_registro, topografo, total, ambiental, servidao, kaffa, nota_id, criado_em
+                 FROM projetos WHERE ns = $1${filtro} ORDER BY criado_em ASC, id ASC`, params),
+            planilha.ocorrenciasNaPlanilha(ns).catch(() => []),
+        ]);
+        res.json({ success: true, ns, notas: notasR.rows, historico: projR.rows, planilha: naPlanilha });
+    } catch (error) {
+        console.error('Erro GET /api/notas/ocorrencias:', error.message);
+        res.status(500).json({ success: false, error: 'Erro ao buscar as ocorrências da NS.' });
+    }
+});
+
 app.post('/api/notas', requireAuth, async (req, res) => {
     try {
         const user = req.userDecoded;
@@ -426,25 +514,16 @@ app.post('/api/notas', requireAuth, async (req, res) => {
         if (!topografo || topografo.length > 50) errors.push('Topógrafo é obrigatório e deve ter no máximo 50 caracteres.');
         if (errors.length) return res.status(400).json({ success: false, errors });
 
-        // Mesma NS já aberta na lista (da mesma pessoa ou da mesma empresa)?
-        const dup = await pool.query(
-            `SELECT id, user_email FROM notas
-             WHERE ns = $1 AND gedex_ok = FALSE AND (user_id = $2 OR ($3::text IS NOT NULL AND empresa = $3))
-             LIMIT 1`,
-            [ns, user.user_id, user.empresa || null]
-        );
-        if (dup.rows.length) {
-            const quem = dup.rows[0].user_email && dup.rows[0].user_email !== user.email
-                ? ` (de ${dup.rows[0].user_email})` : '';
-            return res.status(409).json({ success: false, errors: [`Esta NS já está na lista${quem}.`] });
-        }
+        // NS que já apareceu (planilha ou banco) entra mesmo assim, numa linha
+        // nova da planilha, marcada como repetida (laranja).
+        const repetida = await nsRepetida(ns, null);
 
         const aba = planilha.abaDoUsuario(user.email);
         const status = aba ? 'pendente' : 'sem_planilha';
         const ins = await pool.query(
-            `INSERT INTO notas (ns, topografo, user_id, user_email, empresa, aba, planilha_status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-            [ns, topografo, user.user_id, user.email || null, user.empresa || null, aba, status]
+            `INSERT INTO notas (ns, topografo, user_id, user_email, empresa, aba, planilha_status, repetida)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+            [ns, topografo, user.user_id, user.email || null, user.empresa || null, aba, status, repetida]
         );
         const nota = await sincronizarEGravar(ins.rows[0].id);
         res.status(201).json({ success: true, nota });
@@ -480,7 +559,8 @@ app.post('/api/notas/:id/sincronizar', requireAuth, async (req, res) => {
         if (!nota || !podeMexerNaNota(req.userDecoded, nota)) {
             return res.status(404).json({ success: false, error: 'Nota não encontrada.' });
         }
-        const atualizada = await sincronizarEGravar(nota.id);
+        // Pedido explícito da pessoa: se a linha sumiu, lança numa linha nova.
+        const atualizada = await sincronizarEGravar(nota.id, { linhaNova: true });
         res.json({ success: true, nota: atualizada });
     } catch (error) {
         console.error('Erro POST /api/notas/:id/sincronizar:', error.message);
@@ -488,34 +568,134 @@ app.post('/api/notas/:id/sincronizar', requireAuth, async (req, res) => {
     }
 });
 
-// Só apaga nota lançada por engano (sem contagem e sem Gedex).
-// Na planilha, limpa NS e topógrafo apenas se o resto da linha estiver vazio.
+// Exclui a nota (também depois de concluída).
+// Na planilha, apaga só as células que o app escreveu; se a linha tiver algo
+// digitado à mão, não mexe nela e devolve um aviso.
+// ?historico=1 apaga também a(s) contagem(ns) desta nota no histórico.
 app.delete('/api/notas/:id', requireAuth, async (req, res) => {
     try {
         const nota = await buscarNota(req.params.id);
         if (!nota || !podeMexerNaNota(req.userDecoded, nota)) {
             return res.status(404).json({ success: false, error: 'Nota não encontrada.' });
         }
-        if (nota.us_ok || nota.gedex_ok) {
-            return res.status(409).json({ success: false, error: 'Esta nota já tem contagem ou Gedex e não pode ser apagada.' });
-        }
+        const apagarHistorico = req.query.historico === '1';
         const resultado = await planilha.naFila(nota.aba || '-sem-aba-', async () => {
             const atual = await buscarNota(nota.id);
             if (!atual) return { limpou: false };
             let limpeza = { limpou: false };
             try {
-                limpeza = await planilha.limparNota(atual);
+                limpeza = await planilha.limparNota(atual, await linhasDeOutrasNotas(atual));
             } catch (err) {
                 console.error(`Erro ao limpar planilha (nota ${atual.id}):`, err.message);
                 limpeza = { limpou: false, erro: err.message };
             }
+            if (apagarHistorico) {
+                await pool.query('DELETE FROM projetos WHERE nota_id = $1', [atual.id]);
+            } else {
+                await pool.query('UPDATE projetos SET nota_id = NULL WHERE nota_id = $1', [atual.id]);
+            }
             await pool.query('DELETE FROM notas WHERE id = $1', [atual.id]);
             return limpeza;
         });
-        res.json({ success: true, limpouPlanilha: resultado.limpou, erroPlanilha: resultado.erro || null });
+        res.json({
+            success: true,
+            limpouPlanilha: resultado.limpou,
+            avisoPlanilha: resultado.aviso || null,
+            erroPlanilha: resultado.erro || null,
+        });
     } catch (error) {
         console.error('Erro DELETE /api/notas/:id:', error.message);
         res.status(500).json({ success: false, error: 'Erro ao apagar nota.' });
+    }
+});
+
+// Editar a nota (também depois de concluída). Os campos mudados aqui são
+// gravados na planilha por cima do que estiver lá (pedido explícito da pessoa)
+// e também na contagem ligada a ela no histórico.
+app.patch('/api/notas/:id', requireAuth, async (req, res) => {
+    try {
+        const nota = await buscarNota(req.params.id);
+        if (!nota || !podeMexerNaNota(req.userDecoded, nota)) {
+            return res.status(404).json({ success: false, error: 'Nota não encontrada.' });
+        }
+        const b = req.body || {};
+        const ns = b.ns !== undefined ? String(b.ns).trim() : nota.ns;
+        const topografo = b.topografo !== undefined ? String(b.topografo).trim() : nota.topografo;
+
+        const errors = [];
+        if (!/^\d{10}$/.test(ns)) errors.push('NS deve ter exatamente 10 dígitos numéricos.');
+        if (!topografo || topografo.length > 50) errors.push('Topógrafo é obrigatório e deve ter no máximo 50 caracteres.');
+
+        // Campos da contagem: só existem depois que a contagem (ou Kaffa) foi salva
+        let { data_entrada, us, ambiental_servidao, kaffa } = nota;
+        data_entrada = data_entrada ? String(data_entrada).slice(0, 10) : null;
+        if (nota.us_ok) {
+            if (b.kaffa !== undefined) kaffa = b.kaffa === true;
+            if (b.data_entrada !== undefined) {
+                if (!dataISOValida(b.data_entrada)) errors.push('Data de entrada inválida.');
+                else data_entrada = b.data_entrada;
+            }
+            if (b.ambiental !== undefined) {
+                const amb = String(b.ambiental || '');
+                const serv = String(b.servidao || '');
+                if (!['SIM', 'NÃO', ''].includes(amb) || (amb === '' && !kaffa)) errors.push('Ambiental deve ser SIM ou NÃO.');
+                else if (serv && !['SST', 'SSC', 'SSTC'].includes(serv)) errors.push('Servidão deve ser SST, SSC, SSTC ou vazio.');
+                else if (serv && amb !== 'SIM') errors.push('Servidão só existe com ambiental SIM.');
+                else ambiental_servidao = planilha.textoAmbiental(amb, serv);
+            }
+            if (kaffa) {
+                us = null;
+            } else if (b.us !== undefined) {
+                const n = parseFloat(String(b.us).replace(',', '.'));
+                if (Number.isNaN(n) || n < 0) errors.push('US inválida.');
+                else us = Math.round(n * 100) / 100;
+            } else if (nota.kaffa && us === null) {
+                errors.push('Informe a US (a nota deixou de ser Kaffa).');
+            }
+        }
+        if (errors.length) return res.status(400).json({ success: false, errors });
+
+        // O que mudou -> gravar por cima na planilha
+        const forcar = [];
+        if (ns !== nota.ns) forcar.push('ns');
+        if (topografo !== nota.topografo) forcar.push('topografo');
+        const entradaAntes = nota.data_entrada ? String(nota.data_entrada).slice(0, 10) : null;
+        if (data_entrada !== entradaAntes) forcar.push('data_entrada');
+        if (ambiental_servidao !== nota.ambiental_servidao) forcar.push('ambiental');
+        const usAntes = nota.us === null ? null : Number(nota.us);
+        if (kaffa !== nota.kaffa) forcar.push('us', 'data_fechamento', 'obs');
+        else if (us !== usAntes) forcar.push('us');
+
+        const repetida = ns !== nota.ns ? await nsRepetida(ns, nota) : nota.repetida;
+
+        await pool.query(
+            `UPDATE notas SET ns = $2, topografo = $3, data_entrada = $4, us = $5, ambiental_servidao = $6,
+                    kaffa = $7, repetida = $8, atualizado_em = NOW()
+             WHERE id = $1`,
+            [nota.id, ns, topografo, data_entrada, us, ambiental_servidao, kaffa, repetida]
+        );
+
+        // Contagem(ns) desta nota no histórico
+        if (nota.us_ok) {
+            const amb = ambiental_servidao === null ? '' : (ambiental_servidao === 'NÃO' ? 'NÃO' : 'SIM');
+            const serv = ambiental_servidao && ambiental_servidao.startsWith('VA-') ? ambiental_servidao.slice(3) : '';
+            await pool.query(
+                `UPDATE projetos SET ns = $2, topografo = $3, ambiental = $4, servidao = $5,
+                        total = $6, kaffa = $7
+                 WHERE nota_id = $1`,
+                [nota.id, ns, topografo, amb, serv, kaffa ? 0 : (us || 0), kaffa]
+            );
+        } else {
+            await pool.query(`UPDATE projetos SET ns = $2, topografo = $3 WHERE nota_id = $1`, [nota.id, ns, topografo]);
+        }
+
+        const opcoes = { forcar };
+        if (repetida !== nota.repetida) opcoes.pintar = repetida;
+        const atualizada = await sincronizarEGravar(nota.id, opcoes);
+        res.json({ success: true, nota: atualizada });
+    } catch (error) {
+        console.error('Erro PATCH /api/notas/:id:', error.message);
+        res.status(500).json({ success: false, error: 'Erro ao editar nota.' });
     }
 });
 
